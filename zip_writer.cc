@@ -164,13 +164,14 @@ static void ExtractTimeAndDate(time_t when, uint16_t* out_time, uint16_t* out_da
   // The earliest valid time for ZIP file entries is 1980-01-01. See:
   // https://users.cs.jmu.edu/buchhofp/forensics/formats/pkzip.html.
   // Set any time before 1980 to 1980-01-01.
-  if (ptm->tm_year < 80) {
-    ptm->tm_year = 80;
-    ptm->tm_mon = 0;
-    ptm->tm_mday = 1;
-    ptm->tm_hour = 0;
-    ptm->tm_min = 0;
-    ptm->tm_sec = 0;
+  if (ptm == nullptr || ptm->tm_year < 80) {
+    tm_result.tm_year = 80;
+    tm_result.tm_mon = 0;
+    tm_result.tm_mday = 1;
+    tm_result.tm_hour = 0;
+    tm_result.tm_min = 0;
+    tm_result.tm_sec = 0;
+    ptm = &tm_result;
   }
 
   *out_date =
@@ -184,13 +185,14 @@ static void CopyFromFileEntry(const ZipWriter::FileEntry& src, bool use_data_des
   if (use_data_descriptor) {
     // Set this flag to denote that a DataDescriptor struct will appear after the data,
     // containing the crc and size fields.
-    dst->gpb_flags |= kGPBDDFlagMask;
+    dst->gpb_flags = src.gpb_flags | kGPBDDFlagMask;
 
     // The size and crc fields must be 0.
     dst->compressed_size = 0u;
     dst->uncompressed_size = 0u;
     dst->crc32 = 0u;
   } else {
+    dst->gpb_flags = src.gpb_flags;
     dst->compressed_size = src.compressed_size;
     dst->uncompressed_size = src.uncompressed_size;
     dst->crc32 = src.crc32;
@@ -203,8 +205,7 @@ static void CopyFromFileEntry(const ZipWriter::FileEntry& src, bool use_data_des
   dst->extra_field_length = src.padding_length;
 }
 
-int32_t ZipWriter::StartAlignedEntryWithTime(std::string_view path, size_t flags, time_t time,
-                                             uint32_t alignment) {
+int32_t ZipWriter::ValidateEntry(std::string_view path, uint32_t alignment) {
   if (state_ != State::kWritingZip) {
     return kInvalidState;
   }
@@ -214,10 +215,6 @@ int32_t ZipWriter::StartAlignedEntryWithTime(std::string_view path, size_t flags
     return HandleError(kIoError);
   }
 
-  if (flags & kAlign32) {
-    return kInvalidAlign32Flag;
-  }
-
   if (powerof2(alignment) == 0) {
     return kInvalidAlignment;
   }
@@ -225,24 +222,51 @@ int32_t ZipWriter::StartAlignedEntryWithTime(std::string_view path, size_t flags
     return kInvalidAlignment;
   }
 
-  FileEntry file_entry = {};
-  file_entry.local_file_header_offset = current_offset_;
-  file_entry.path = path;
   // No support for larger than 4GB files.
-  if (file_entry.local_file_header_offset > std::numeric_limits<uint32_t>::max()) {
+  if (current_offset_ > std::numeric_limits<uint32_t>::max()) {
     return HandleError(kIoError);
   }
 
-  if (!IsValidEntryName(reinterpret_cast<const uint8_t*>(file_entry.path.data()),
-                        file_entry.path.size())) {
+  if (!IsValidEntryName(reinterpret_cast<const uint8_t*>(path.data()), path.size())) {
     return kInvalidEntryName;
   }
+
+  return kNoError;
+}
+
+int32_t ZipWriter::StartAlignedEntryWithTime(std::string_view path, size_t flags, time_t time,
+                                             uint32_t alignment) {
+  int32_t result = ValidateEntry(path, alignment);
+  if (result != kNoError) {
+    return result;
+  }
+
+  if (flags & kAlign32) {
+    return kInvalidAlign32Flag;
+  }
+
+  FileEntry file_entry = {};
+  file_entry.local_file_header_offset = current_offset_;
+  file_entry.path = path;
 
   if (flags & ZipWriter::kCompress) {
     file_entry.compression_method = kCompressDeflated;
 
-    int compression_level = (flags & ZipWriter::kDefaultCompression) ? 6 : 9;
-    int32_t result = PrepareDeflate(compression_level);
+    int compression_level = 9;
+    if (flags & ZipWriter::kMinimumCompression) {
+      compression_level = 1;
+    } else if (flags & ZipWriter::kDefaultCompression) {
+      compression_level = 6;
+    }
+
+    if (compression_level == 9) {
+      file_entry.gpb_flags = kGPBCompressionMaximum;
+    } else if (compression_level == 1) {
+      file_entry.gpb_flags = kGPBCompressionMinimum;
+    } else {
+      file_entry.gpb_flags = kGPBCompressionNormal;
+    }
+    result = PrepareDeflate(compression_level);
     if (result != kNoError) {
       return result;
     }
@@ -293,6 +317,72 @@ int32_t ZipWriter::StartAlignedEntryWithTime(std::string_view path, size_t flags
   current_file_entry_ = std::move(file_entry);
   current_offset_ = offset;
   state_ = State::kWritingEntry;
+  return kNoError;
+}
+
+int32_t ZipWriter::StartRawEntryWithTime(std::string_view path, time_t time,
+                                         uint16_t compression_method, uint16_t gpbf,
+                                         uint32_t uncompressed_size, uint32_t compressed_size,
+                                         uint32_t crc32, uint32_t alignment) {
+  int32_t result = ValidateEntry(path, alignment);
+  if (result != kNoError) {
+    return result;
+  }
+
+  // Clear the data descriptor flag since we write the size/CRC directly to the Local File Header.
+  gpbf &= ~kGPBDDFlagMask;
+
+  FileEntry file_entry = {};
+  file_entry.local_file_header_offset = current_offset_;
+  file_entry.path = path;
+
+  file_entry.compression_method = compression_method;
+  file_entry.uncompressed_size = uncompressed_size;
+  file_entry.compressed_size = compressed_size;
+  file_entry.crc32 = crc32;
+  file_entry.gpb_flags = gpbf;
+  ExtractTimeAndDate(time, &file_entry.last_mod_time, &file_entry.last_mod_date);
+
+  off_t offset = current_offset_ + sizeof(LocalFileHeader) + file_entry.path.size();
+  // prepare a pre-zeroed 4K memory block in case when we need to pad some aligned data.
+  static constexpr char kSmallZeroPadding[4096] = {};
+  // use this buffer if our preallocated one is too small
+  std::vector<char> zero_padding_big;
+  const char* zero_padding = nullptr;
+
+  if (alignment != 0 && (offset & (alignment - 1))) {
+    // Pad the extra field so the data will be aligned.
+    uint16_t padding = static_cast<uint16_t>(alignment - (offset % alignment));
+    file_entry.padding_length = padding;
+    offset += padding;
+    if (padding <= std::size(kSmallZeroPadding)) {
+      zero_padding = kSmallZeroPadding;
+    } else {
+      zero_padding_big.resize(padding, 0);
+      zero_padding = zero_padding_big.data();
+    }
+  }
+
+  LocalFileHeader header = {};
+  CopyFromFileEntry(file_entry, false /*use_data_descriptor*/, &header);
+  header.gpb_flags = gpbf;
+
+  if (fwrite(&header, sizeof(header), 1, file_) != 1) {
+    return HandleError(kIoError);
+  }
+
+  if (fwrite(path.data(), 1, path.size(), file_) != path.size()) {
+    return HandleError(kIoError);
+  }
+
+  if (file_entry.padding_length != 0 &&
+      fwrite(zero_padding, 1, file_entry.padding_length, file_) != file_entry.padding_length) {
+    return HandleError(kIoError);
+  }
+
+  current_file_entry_ = std::move(file_entry);
+  current_offset_ = offset;
+  state_ = State::kWritingRawEntry;
   return kNoError;
 }
 
@@ -349,6 +439,13 @@ int32_t ZipWriter::PrepareDeflate(int compression_level) {
 }
 
 int32_t ZipWriter::WriteBytes(const void* data, size_t len) {
+  if (state_ == State::kWritingRawEntry) {
+    if (fwrite(data, 1, len, file_) != len) {
+      return HandleError(kIoError);
+    }
+    current_offset_ += len;
+    return kNoError;
+  }
   if (state_ != State::kWritingEntry) {
     return HandleError(kInvalidState);
   }
@@ -466,6 +563,11 @@ bool ZipWriter::ShouldUseDataDescriptor() const {
 }
 
 int32_t ZipWriter::FinishEntry() {
+  if (state_ == State::kWritingRawEntry) {
+    files_.emplace_back(std::move(current_file_entry_));
+    state_ = State::kWritingZip;
+    return kNoError;
+  }
   if (state_ != State::kWritingEntry) {
     return kInvalidState;
   }
@@ -522,6 +624,7 @@ int32_t ZipWriter::Finish() {
   for (FileEntry& file : files_) {
     CentralDirectoryRecord cdr = {};
     cdr.record_signature = CentralDirectoryRecord::kSignature;
+    cdr.gpb_flags = file.gpb_flags;
     if (ShouldUseDataDescriptor()) {
       cdr.gpb_flags |= kGPBDDFlagMask;
     }

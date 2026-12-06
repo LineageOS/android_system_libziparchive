@@ -15,6 +15,7 @@
  */
 
 #include "ziparchive/zip_writer.h"
+#include "zip_archive_common.h"
 #include "ziparchive/zip_archive.h"
 
 #include <android-base/test_utils.h>
@@ -509,4 +510,166 @@ static ::testing::AssertionResult AssertFileEntryContentsEq(const std::string& e
                                          << "' does not match expected '" << expected << "'";
   }
   return ::testing::AssertionSuccess();
+}
+
+TEST_F(zipwriter, CheckCompressionLevelGpbFlags) {
+  ZipWriter writer(file_);
+
+  // Start an entry with level 9 (Maximum compression)
+  ASSERT_EQ(0, writer.StartEntry("file9.txt", ZipWriter::kCompress));
+  ASSERT_EQ(0, writer.WriteBytes("he", 2));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  // Start an entry with level 6 (Normal compression)
+  ASSERT_EQ(0,
+            writer.StartEntry("file6.txt", ZipWriter::kCompress | ZipWriter::kDefaultCompression));
+  ASSERT_EQ(0, writer.WriteBytes("llo", 3));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  // Start an entry with level 1 (Minimum compression)
+  ASSERT_EQ(0,
+            writer.StartEntry("file1.txt", ZipWriter::kCompress | ZipWriter::kMinimumCompression));
+  ASSERT_EQ(0, writer.WriteBytes("world", 5));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  ASSERT_EQ(0, writer.Finish());
+
+  ASSERT_GE(0, lseek(fd_, 0, SEEK_SET));
+
+  ZipArchiveHandle handle;
+  ASSERT_EQ(0, OpenArchiveFd(fd_, "temp", &handle, false));
+
+  ZipEntry data9;
+  ASSERT_EQ(0, FindEntry(handle, "file9.txt", &data9));
+  EXPECT_EQ(kCompressDeflated, data9.method);
+  // Level 9 uses maximum compression
+  EXPECT_EQ(kGPBCompressionMaximum, data9.gpbf & (3 << 1));
+
+  ZipEntry data6;
+  ASSERT_EQ(0, FindEntry(handle, "file6.txt", &data6));
+  EXPECT_EQ(kCompressDeflated, data6.method);
+  // Level 6 uses normal compression
+  EXPECT_EQ(kGPBCompressionNormal, data6.gpbf & (3 << 1));
+
+  ZipEntry data1;
+  ASSERT_EQ(0, FindEntry(handle, "file1.txt", &data1));
+  EXPECT_EQ(kCompressDeflated, data1.method);
+  // Level 6 uses normal compression
+  EXPECT_EQ(kGPBCompressionMinimum, data1.gpbf & (3 << 1));
+
+  CloseArchive(handle);
+}
+
+static void WriteRawEntryTestImpl(FILE* file, int fd, bool compress) {
+  // Create a zip file with four entries, two small and two large.
+  TemporaryFile source_zip_file;
+  FILE* source_file = fdopen(source_zip_file.fd, "w+");
+  ASSERT_NE(source_file, nullptr);
+  ZipWriter writer(source_file);
+
+  uint32_t flags = compress ? ZipWriter::kCompress : 0;
+
+  const char* small_text = "small data";
+  ASSERT_EQ(0, writer.StartEntry("small.txt", flags));
+  ASSERT_EQ(0, writer.WriteBytes(small_text, strlen(small_text)));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  ASSERT_EQ(0, writer.StartEntry("small_aligned.txt", flags));
+  ASSERT_EQ(0, writer.WriteBytes(small_text, strlen(small_text)));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  std::string large_text(1024 * 1024, 'a');
+  ASSERT_EQ(0, writer.StartEntry("large.txt", flags));
+  ASSERT_EQ(0, writer.WriteBytes(large_text.data(), large_text.size()));
+  ASSERT_EQ(0, writer.FinishEntry());
+
+  ASSERT_EQ(0, writer.StartEntry("large_aligned.txt", flags));
+  ASSERT_EQ(0, writer.WriteBytes(large_text.data(), large_text.size()));
+  ASSERT_EQ(0, writer.FinishEntry());
+  ASSERT_EQ(0, writer.Finish());
+  fflush(source_file);
+
+  // Open the source zip file for reading.
+  ZipArchiveHandle archive;
+  ASSERT_EQ(0, OpenArchiveFd(source_zip_file.fd, "source", &archive, false));
+
+  // Write raw entries to a new zip file.
+  ZipWriter raw_writer(file);
+
+  void* cookie;
+  ASSERT_EQ(0, StartIteration(archive, &cookie));
+  ZipEntry64 entry;
+  std::string name;
+  while (Next(cookie, &entry, &name) == 0) {
+    uint32_t alignment = 0;
+    if (name == "small_aligned.txt" || name == "large_aligned.txt") {
+      alignment = 4;
+    }
+    ASSERT_EQ(0, raw_writer.StartRawEntryWithTime(name, 0, entry.method, entry.gpbf,
+                                                  static_cast<uint32_t>(entry.uncompressed_length),
+                                                  static_cast<uint32_t>(entry.compressed_length),
+                                                  entry.crc32, alignment));
+
+    std::vector<uint8_t> compressed_data(static_cast<size_t>(entry.compressed_length));
+    ASSERT_EQ(0, fseeko(source_file, entry.offset, SEEK_SET));
+    ASSERT_EQ(compressed_data.size(),
+              fread(compressed_data.data(), 1, compressed_data.size(), source_file));
+
+    ASSERT_EQ(0, raw_writer.WriteBytes(compressed_data.data(), compressed_data.size()));
+    ASSERT_EQ(0, raw_writer.FinishEntry());
+  }
+  EndIteration(cookie);
+  CloseArchive(archive);
+  ASSERT_EQ(0, raw_writer.Finish());
+  fflush(file);
+
+  // Validate the resulting zip file.
+  ZipArchiveHandle raw_archive;
+  ASSERT_EQ(0, OpenArchiveFd(fd, "raw_dest", &raw_archive, false));
+
+  ZipArchiveHandle original_archive;
+  ASSERT_EQ(0, OpenArchiveFd(source_zip_file.fd, "source", &original_archive, false));
+
+  ZipEntry64 small_entry;
+  ASSERT_EQ(0, FindEntry(raw_archive, "small.txt", &small_entry));
+  ASSERT_EQ(strlen(small_text), small_entry.uncompressed_length);
+  ZipEntry64 original_small_entry;
+  ASSERT_EQ(0, FindEntry(original_archive, "small.txt", &original_small_entry));
+  ASSERT_EQ(original_small_entry.gpbf, small_entry.gpbf);
+
+  ZipEntry64 small_aligned_entry;
+  ASSERT_EQ(0, FindEntry(raw_archive, "small_aligned.txt", &small_aligned_entry));
+  ASSERT_EQ(strlen(small_text), small_aligned_entry.uncompressed_length);
+  EXPECT_EQ(0, small_aligned_entry.offset & 0x03);
+  ZipEntry64 original_small_aligned_entry;
+  ASSERT_EQ(0, FindEntry(original_archive, "small_aligned.txt", &original_small_aligned_entry));
+  ASSERT_EQ(original_small_aligned_entry.gpbf, small_aligned_entry.gpbf);
+
+  ZipEntry64 large_entry;
+  ASSERT_EQ(0, FindEntry(raw_archive, "large.txt", &large_entry));
+  ASSERT_EQ(large_text.size(), large_entry.uncompressed_length);
+  ZipEntry64 original_large_entry;
+  ASSERT_EQ(0, FindEntry(original_archive, "large.txt", &original_large_entry));
+  ASSERT_EQ(original_large_entry.gpbf, large_entry.gpbf);
+
+  ZipEntry64 large_aligned_entry;
+  ASSERT_EQ(0, FindEntry(raw_archive, "large_aligned.txt", &large_aligned_entry));
+  ASSERT_EQ(large_text.size(), large_aligned_entry.uncompressed_length);
+  EXPECT_EQ(0, large_aligned_entry.offset & 0x03);
+  ZipEntry64 original_large_aligned_entry;
+  ASSERT_EQ(0, FindEntry(original_archive, "large_aligned.txt", &original_large_aligned_entry));
+  ASSERT_EQ(original_large_aligned_entry.gpbf, large_aligned_entry.gpbf);
+
+  CloseArchive(original_archive);
+  CloseArchive(raw_archive);
+  fclose(source_file);
+  source_zip_file.release();
+}
+
+TEST_F(zipwriter, WriteRawEntry) {
+  ASSERT_NO_FATAL_FAILURE(WriteRawEntryTestImpl(file_, fd_, true));
+}
+
+TEST_F(zipwriter, WriteRawEntryStored) {
+  ASSERT_NO_FATAL_FAILURE(WriteRawEntryTestImpl(file_, fd_, false));
 }

@@ -72,6 +72,11 @@ class ZipWriter {
      * be used.
      */
     kDefaultCompression = 0x04,
+
+    /**
+     * Flag to use gzip's lowest (and fastest) level of compression (1).
+     */
+    kMinimumCompression = 0x08,
   };
 
   /**
@@ -87,6 +92,7 @@ class ZipWriter {
     uint16_t last_mod_date;
     uint16_t padding_length;
     off64_t local_file_header_offset;
+    uint16_t gpb_flags;
   };
 
   static const char* ErrorCodeString(int32_t error_code);
@@ -133,6 +139,13 @@ class ZipWriter {
   int32_t StartAlignedEntryWithTime(std::string_view path, size_t flags, time_t time, uint32_t alignment);
 
   /**
+   * Starts a new zip entry with raw compressed data.
+   */
+  int32_t StartRawEntryWithTime(std::string_view path, time_t time, uint16_t compression_method,
+                                uint16_t gpbf, uint32_t uncompressed_size, uint32_t compressed_size,
+                                uint32_t crc32, uint32_t alignment);
+
+  /**
    * Writes bytes to the zip file for the previously started zip entry.
    * Returns 0 on success, and an error value < 0 on failure.
    */
@@ -169,6 +182,7 @@ class ZipWriter {
   DISALLOW_COPY_AND_ASSIGN(ZipWriter);
 
   int32_t HandleError(int32_t error_code);
+  int32_t ValidateEntry(std::string_view path, uint32_t alignment);
   int32_t PrepareDeflate(int compression_level);
   int32_t StoreBytes(FileEntry* file, const void* data, uint32_t len);
   int32_t CompressBytes(FileEntry* file, const void* data, uint32_t len);
@@ -178,6 +192,7 @@ class ZipWriter {
   enum class State {
     kWritingZip,
     kWritingEntry,
+    kWritingRawEntry,
     kDone,
     kError,
   };
